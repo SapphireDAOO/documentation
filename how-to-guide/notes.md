@@ -6,11 +6,12 @@ For privacy, each note is locked (encrypted) before it is stored. The app genera
 
 Your secret key isn't stored anywhere: the first time you read or write a note, your wallet asks you to sign a free message (no gas) that the app turns into that key. You only sign this once per tab; the key then stays in memory for the rest of the session. Writing or opening a note also requires being signed in (see [Signing In & Transactions](signing-in-and-transactions.md)).
 
+Notes only exist on the Simple Processor. Invoices created through an intermediated platform have no notes feature.
+
 ### Where you can add notes
 
 * Create invoice: add a note when requesting payment.
 * Pay page: add a note when completing a payment.
-* Checkout (intermediated platform): add a note before paying with a token.
 * Invoice details: use the Notes section to add follow‑up messages.
 
 ### Sharing options

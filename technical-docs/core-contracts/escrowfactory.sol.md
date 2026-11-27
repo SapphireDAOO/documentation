@@ -18,7 +18,7 @@ function computeSalt(address _seller, address _buyer, uint216 _invoiceId) public
 | :----------: | :-------: | :----------------------------------------------------: |
 |  `_seller`  | `address` |        The address of the invoice seller.        |
 |  `_buyer`   | `address` |        The address of the invoice buyer.         |
-| `_invoiceId` | `uint216` |         The unique nonce of the invoice.          |
+| `_invoiceId` | `uint216` |         The invoice ID.          |
 
 **Returns**
 
