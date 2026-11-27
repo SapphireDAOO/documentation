@@ -9,7 +9,7 @@ The `IntermediatedPaymentProcessor` contract supports creating, managing, and se
 * Invoice Cancellation
 * Refunds
 
-Every value-moving entrypoint (`createSingleInvoice`, `createMetaInvoice`, `payInvoice`, `payMetaInvoiceWithValue`, `payMetaInvoice`, `createDispute`, `handleDispute`, `release`, `refund`) reverts with `ContractPaused` while [PaymentProcessorStorage.sol](paymentprocessorstorage.sol.md#pause) reports the system paused. `cancelInvoice` and `resolveDispute` are exempt since neither moves funds.
+Every value-moving entrypoint (`createSingleInvoice`, `createMetaInvoice`, `payInvoice`, `payMetaInvoiceWithValue`, `payMetaInvoice`, `createDispute`, `handleDispute`, `release`, `refund`) reverts with `ContractPaused` while [PaymentProcessorStorage.sol](paymentprocessorstorage.sol.md#pause) reports the system paused. `cancelInvoice`, `resolveDispute`, `expireDispute`, and `setInvoiceReleaseTime` are exempt since none of them move funds.
 
 You can find the full code implementation [here](https://github.com/SapphireDAOO/payment-processor/blob/main/src/IntermediatedPaymentProcessor.sol)
 
@@ -263,7 +263,7 @@ function payMetaInvoiceWithValue(uint216 _invoiceId, address[] calldata _feeRece
 
 #### payMetaInvoice
 
-Pays all sub-invoices in a meta invoice using native ETH or ERC20.
+Pays all sub-invoices in a meta invoice using an ERC20 token. Native payments go through [payMetaInvoiceWithValue](#paymetainvoicewithvalue) instead; reverts with `InvalidNativePayment` if `_paymentToken` is `address(0)`.
 
 Canceled sub-invoices are automatically excluded. Sub-invoices not in CREATED state are silently skipped, but still consume their slot in `_feeReceivers`. Reverts with `PaymentTokenNotAllowed` if `_paymentToken` isn't a registered token for any paid sub-invoice. `_feeReceivers` follows the same rules as [payMetaInvoiceWithValue](#paymetainvoicewithvalue): one entry per sub-invoice in `subInvoiceIds` order, authorized by a single signature over the array (see [FeeAuthorizationLib](../library/feeauthorizationlib.sol.md)). Guarded by `nonReentrant`.
 
@@ -283,18 +283,11 @@ function payMetaInvoice(uint216 _invoiceId, address _paymentToken, address[] cal
 | `_feeReceivers`  | `address[]` | The fee receiver for each sub-invoice, in `subInvoiceIds` order. |
 |      `_data`     |   `bytes`   | The fee signer's 65-byte ECDSA signature over the whole array's authorization digest. |
 
-**Parameters**
-
-|       Name      |    Type   |                          Description                          |
-| :-------------: | :-------: | :-----------------------------------------------------------: |
-|   `_invoiceId`  | `uint216` |                The meta invoice ID to be paid.                |
-| `_paymentToken` | `address` | The token address used for payment. |
-
 #### createDispute
 
 Creates a dispute for an invoice.
 
-Callable only by the intermediated platform. Only valid for invoices in the PAID state (reverts `InvalidInvoiceState` otherwise). Transitions the invoice to DISPUTED, blocking `release` until the dispute is resolved, dismissed, or settled. There is no automated release queue/heap in this contract; release only ever happens via an explicit intermediated-platform call.
+Callable only by the intermediated platform. Only valid for invoices in the PAID state (reverts `InvalidInvoiceState` otherwise). Transitions the invoice to DISPUTED, blocking `release` until the dispute is resolved, dismissed, settled, or expired. There is no automated release queue/heap in this contract; release only ever happens via an explicit intermediated-platform call.
 
 ```solidity
 function createDispute(uint216 _invoiceId) external onlyIntermediatedPlatformsOperator whenNotPaused;
@@ -331,7 +324,7 @@ function handleDispute(uint216 _invoiceId, uint8 _resolution, uint256 _sellerSha
 
 Releases escrowed funds to the seller.
 
-Callable only by the intermediated platform. Valid for invoices in the PAID, DISPUTE\_RESOLVED, DISPUTE\_DISMISSED, or DISPUTE\_EXPIRED state (reverts `InvalidInvoiceState` otherwise). `releaseAt` is recorded on the invoice but not enforced here; the operator decides when to release, and [setInvoiceReleaseTime](#setinvoicereleasetime) no longer affects whether a release is allowed. Platform fees are deducted before the net amount is transferred to the seller, using the fee rate captured on the invoice at creation (`feeRate`), not the current global fee rate, so a later change to the global rate never affects an already-created invoice. The fee is paid to the fee receiver authorized when the invoice was paid (`feeReceiver`), including sub-invoices paid through a meta-invoice, each of which carries its own; the fallback to [`PaymentProcessorStorage`'s global fee receiver](paymentprocessorstorage.sol.md#fee_receiver) only covers invoices paid before per-invoice receivers existed. The seller is paid in the invoice's payment token. The fee is paid in that token too when the escrow holds an ERC20; when the escrow holds native currency the fee is pulled out, wrapped into the WETH contract [configured on `PaymentProcessorStorage`](paymentprocessorstorage.sol.md#weth), and sent on as WETH, so a receiver that rejects native transfers is still paid. The invoice transitions to RELEASED and its balance is zeroed. There is no heap; this is always a direct, manually-triggered release. If the fee transfer itself fails, it does not revert the release; a `TransferFailed` event is emitted instead.
+Callable only by the intermediated platform. Valid for invoices in the PAID, DISPUTE\_RESOLVED, DISPUTE\_DISMISSED, or DISPUTE\_EXPIRED state (reverts `InvalidInvoiceState` otherwise). `releaseAt` is recorded on the invoice but not enforced here; the operator decides when to release, and [setInvoiceReleaseTime](#setinvoicereleasetime) no longer affects whether a release is allowed. Platform fees are deducted before the net amount is transferred to the seller, using the fee rate captured on the invoice at creation (`feeRate`), not the current global fee rate, so a later change to the global rate never affects an already-created invoice. Reverts with `EscrowWithdrawFailed` if the seller's own transfer fails. The fee is paid to the fee receiver authorized when the invoice was paid (`feeReceiver`), including sub-invoices paid through a meta-invoice, each of which carries its own; the fallback to [`PaymentProcessorStorage`'s global fee receiver](paymentprocessorstorage.sol.md#fee_receiver) only covers invoices paid before per-invoice receivers existed. The seller is paid in the invoice's payment token. The fee is paid in that token too when the escrow holds an ERC20; when the escrow holds native currency the fee is pulled out, wrapped into the WETH contract [configured on `PaymentProcessorStorage`](paymentprocessorstorage.sol.md#weth), and sent on as WETH, so a receiver that rejects native transfers is still paid. The invoice transitions to RELEASED and its balance is zeroed. There is no heap; this is always a direct, manually-triggered release. If the fee transfer itself fails, it does not revert the release; a `TransferFailed` event is emitted instead.
 
 ```solidity
 function release(uint216 _invoiceId) external onlyIntermediatedPlatformsOperator whenNotPaused;
@@ -507,7 +500,7 @@ function isPaymentTokenAllowed(uint216 _invoiceId, address _paymentToken) extern
 
 #### totalUniqueInvoiceCreated
 
-Returns the total number of unique invoices created.
+Returns the total number of unique invoices created by this processor. Backed by this contract's own invoice-nonce counter, not a shared one on `PaymentProcessorStorage`; `SimplePaymentProcessor` keeps a separate counter of its own.
 
 ```solidity
 function totalUniqueInvoiceCreated() external view returns (uint216 totalInvoices);
@@ -535,17 +528,17 @@ function totalMetaInvoiceCreated() external view returns (uint216 totalMetaInvoi
 
 #### getNextInvoiceNonce
 
-Returns the nonce that will be assigned to the next invoice.
+Returns the nonce that will be assigned to the next invoice created by this processor.
 
 ```solidity
-function getNextInvoiceNonce() external view returns (uint216 nextInvoiceNonce);
+function getNextInvoiceNonce() external view returns (uint216 nextInvoiceNonceValue);
 ```
 
 **Returns**
 
-|        Name        |    Type   |          Description          |
-| :----------------: | :-------: | :---------------------------: |
-| `nextInvoiceNonce` | `uint216` | The next invoice nonce value. |
+|          Name          |    Type   |          Description          |
+| :---------------------: | :-------: | :---------------------------: |
+| `nextInvoiceNonceValue` | `uint216` | The next invoice nonce value. |
 
 #### getNextMetaInvoiceNonce
 
@@ -563,10 +556,10 @@ function getNextMetaInvoiceNonce() external view returns (uint216 nextMetaInvoic
 
 #### \_getDecimals
 
-Returns the decimal precision of an ERC20 token by calling its `decimals()` function. Declared `public`, so it's part of the contract's ABI despite the underscore-prefixed name. Falls back to `DEFAULT_DECIMAL` (18) if the call fails or the token doesn't implement `decimals()`.
+Internal helper returning the decimal precision of an ERC20 token by calling its `decimals()` function. Falls back to `DEFAULT_DECIMAL` (18) if the call fails or the token doesn't implement `decimals()`. Not part of the contract's ABI.
 
 ```solidity
-function _getDecimals(address _token) public view returns (uint8 tokenDecimals);
+function _getDecimals(address _token) internal view returns (uint8 tokenDecimals);
 ```
 
 **Parameters**
@@ -796,7 +789,7 @@ event InvoiceCanceled(uint216 indexed invoiceId);
 
 #### DisputeCreated
 
-Emitted when a dispute is raised for an invoice by the buyer.
+Emitted when the operator opens a dispute on an invoice.
 
 ```solidity
 event DisputeCreated(uint216 indexed invoiceId);
@@ -870,20 +863,6 @@ event UpdateReleaseTime(uint216 indexed invoiceId, uint256 newHoldPeriod);
 | `invoiceId`     | `uint216` | The unique identifier of the invoice whose release time was modified. |
 | `newHoldPeriod` | `uint256` | The updated escrow hold duration in seconds.                       |
 
-#### LockedPaymentRecovered
-
-Declared in `IIntermediatedPaymentProcessor` but **never emitted** by this contract; there is no locked/burned-fund recovery path here at all, so this event is currently unreachable dead ABI surface. (`SimplePaymentProcessor` no longer has an equivalent either; exhausted withdrawal retries there now burn the funds instead of locking them for recovery.)
-
-```solidity
-event LockedPaymentRecovered(uint216 indexed invoiceId, address indexed recipient, uint256 amount);
-```
-
-| Name        | Type      | Description                                       |
-| :----------: | :-------: | :------------------------------------------------: |
-| `invoiceId` | `uint216` | The ID of the locked invoice that was recovered.  |
-| `recipient` | `address` | The address that received the recovered funds.    |
-| `amount`    | `uint256` | The amount of funds recovered.                    |
-
 #### TransferFailed
 
 Emitted when a best-effort fee or payout transfer fails during release or dispute settlement. Does not revert the calling transaction; funds remain in escrow for later manual recovery.
@@ -902,7 +881,7 @@ event TransferFailed(uint216 indexed invoiceId, address indexed recipient, uint2
 
 | Error | Description |
 | :----: | :----------: |
-| `UnsupportedToken()` | Thrown when a payment is attempted with a token not supported by the processor. |
+| `UnsupportedToken()` | Thrown when an invoice lists a payment token the OracleManager does not support. |
 | `InvoiceExpired()` | Thrown when a payment is attempted on an invoice that has passed its expiry timestamp. |
 | `StalePrice()` | Thrown when the Chainlink round is incomplete (`answeredInRound < roundId`). |
 | `SequencerDown()` | Thrown when the L2 sequencer is down or still within the post-restart grace period. |
@@ -928,8 +907,7 @@ event TransferFailed(uint216 indexed invoiceId, address indexed recipient, uint2
 | `MetaInvoiceAlreadyExists()` | Thrown when a computed meta-invoice ID is already assigned in storage. |
 | `InvalidDisputeResolution()` | Thrown when the dispute resolution type is invalid. |
 | `ContractPaused()` | Thrown when a value-moving entrypoint is called while the system is paused. |
-| `InvalidSellersPayoutShare()` | Thrown when the seller's payout share exceeds the allowed limit (10000 BPS). |
+| `InvalidSellersPayoutShare()` | Thrown when a seller or refund share is outside its allowed basis-point range. |
 | `InvalidSeller()` | Thrown when an invoice is created with the zero address as the seller. |
-| `EscrowWithdrawFailed()` | Thrown when the escrow contract fails to execute a withdrawal. |
+| `EscrowWithdrawFailed()` | Thrown when an escrow withdrawal fails during a release, refund, or dispute settlement. |
 | `UnexpectedNativeTransfer()` | Thrown when native currency is sent to the processor outside of a fee being wrapped into WETH. |
-| `InvalidOracle()` | Declared but never thrown; `ORACLE` is fixed at construction now, with no setter left to validate against. |

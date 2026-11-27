@@ -1,6 +1,6 @@
 # MultiSig.sol
 
-The MultiSig contract is a multisignature governance contract for privileged payment processor administration. It replaces a single-owner key with collective authorization across a defined signer set. Administrative calls (fee updates, decision windows, locked fund recovery, oracle updates, etc.) to [SimplePaymentProcessor.sol](simplepaymentprocessor.sol.md), [IntermediatedPaymentProcessor.sol](intermediatedpaymentprocessor.sol.md), and [PaymentProcessorStorage.sol](paymentprocessorstorage.sol.md) must pass through this contract via propose → approve → execute.
+The MultiSig contract is a multisignature governance contract for privileged payment processor administration. It replaces a single-owner key with collective authorization across a defined signer set. It owns [PaymentProcessorStorage.sol](paymentprocessorstorage.sol.md), so every owner-only call in the system (pausing, operator and fee-signer changes, [OracleManager.sol](oraclemanager.sol.md) price feeds, [Sweeper.sol](sweeper.sol.md) sweeps, release times) must pass through this contract via propose → approve → execute. `MultiSig` itself is a valid call target too, for signer and threshold management.
 
 Signer management and threshold updates are self-referential: `addSigner`, `removeSigner`, `updateThreshold`, and `cancelTransaction` are only callable by the MultiSig contract itself, so they can only be triggered as the executed result of a transaction proposed and approved against the MultiSig contract, going through the same flow as any other admin call.
 
@@ -37,6 +37,8 @@ uint8 constant MINIMUM_SIGNERS = 2;
 
 Deploys the multisig with an initial signer set and approval threshold.
 
+Reverts with `InsufficientSigners` if fewer than `MINIMUM_SIGNERS` are given, `InvalidSigner` if any is the zero address, or `AlreadyASigner` if the array repeats an address.
+
 ```solidity
 constructor(address[] memory _initialSigners, uint256 _initialThreshold);
 ```
@@ -45,24 +47,23 @@ constructor(address[] memory _initialSigners, uint256 _initialThreshold);
 
 |         Name         |     Type    |                                     Description                                    |
 | :-------------------: | :---------: | :---------------------------------------------------------------------------------: |
-|   `_initialSigners`   | `address[]` |          Array of addresses to register as signers (minimum 2).                     |
+|   `_initialSigners`   | `address[]` |          Distinct, non-zero addresses to register as signers (minimum 2).           |
 | `_initialThreshold`   |  `uint256`  | Minimum approvals required for execution; must be at least a majority of `_initialSigners.length` and no more than that length. |
 
 #### proposeTransaction
 
-Proposes a new administrative transaction targeting a payment processor. Only callable by a registered signer. The proposer's approval is recorded immediately, so a fresh proposal starts with an `approvalCount` of 1.
+Proposes a new administrative transaction. Only callable by a registered signer. The proposer's approval is recorded immediately, so a fresh proposal starts with an `approvalCount` of 1. Reverts with `InvalidTarget` if `_target` is the zero address.
 
 ```solidity
-function proposeTransaction(address _target, uint256 _value, bytes calldata _data) external returns (bytes32 txHash);
+function proposeTransaction(address _target, bytes calldata _data) external returns (bytes32 txHash);
 ```
 
 **Parameters**
 
 |   Name    |   Type    |                            Description                            |
 | :-------: | :-------: | :-----------------------------------------------------------------: |
-| `_target` | `address` | Payment processor address (SimplePaymentProcessor or IntermediatedPaymentProcessor). |
-| `_value`  | `uint256` |               ETH to forward; must be 0 for admin calls.             |
-| `_data`   |  `bytes`  |             ABI-encoded payment processor admin function call.      |
+| `_target` | `address` | Contract to call, e.g. `PaymentProcessorStorage`, `OracleManager`, or this `MultiSig`. |
+| `_data`   |  `bytes`  |             ABI-encoded admin function call.      |
 
 **Returns**
 
@@ -72,7 +73,7 @@ function proposeTransaction(address _target, uint256 _value, bytes calldata _dat
 
 #### approveTransaction
 
-Records the caller's approval for a proposed transaction. Only callable by a registered signer who has not already approved. Automatically transitions the transaction to `APPROVED` (emitting `TransactionApproved`) once the approval count meets the threshold.
+Records the caller's approval for a `PROPOSED` or `APPROVED` transaction. Only callable by a registered signer who has not already approved. For a `PROPOSED` transaction, automatically transitions it to `APPROVED` (emitting `TransactionApproved`) once the approval count meets the threshold. Approving an already-`APPROVED` transaction simply adds to the count, which matters if a signer who approved earlier is later removed: a fresh approval from a current signer keeps `executeTransaction` viable.
 
 ```solidity
 function approveTransaction(bytes32 _txHash) external;
@@ -86,17 +87,20 @@ function approveTransaction(bytes32 _txHash) external;
 
 #### executeTransaction
 
-Executes an `APPROVED` transaction by forwarding the encoded call to the target contract. Only callable by a registered signer.
+Executes a `PROPOSED` or `APPROVED` transaction by forwarding the encoded call to the target contract. Only callable by a registered signer.
+
+The on-chain `approvalCount` is informational only; execution recounts from `_approvers`, so a removed signer's earlier approval never counts toward this call even if the stored count still includes it. `_approvers` must be strictly ascending by address (reverts `ApproversNotSorted` otherwise, which also rules out duplicates) and every entry must be a current signer who approved `_txHash` (reverts `InvalidApprover` naming the first one that isn't). Reverts with `TransactionNotApproved` if fewer than `threshold` approvers are supplied.
 
 ```solidity
-function executeTransaction(bytes32 _txHash) external returns (bytes memory);
+function executeTransaction(bytes32 _txHash, address[] calldata _approvers) external returns (bytes memory);
 ```
 
 **Parameters**
 
 |   Name    |   Type    |                     Description                    |
 | :-------: | :-------: | :---------------------------------------------------: |
-| `_txHash` | `bytes32` | Identifier of the approved transaction to execute. |
+| `_txHash` | `bytes32` | Identifier of the transaction to execute. |
+| `_approvers` | `address[]` | At least `threshold` current signers who approved `_txHash`, sorted ascending by address. |
 
 **Returns**
 
@@ -120,7 +124,7 @@ function cancelTransaction(bytes32 _txHash) external;
 
 #### addSigner
 
-Adds a new signer to the authorized set, then resyncs the threshold to a majority of the new signer count. Only callable by the multisig contract itself via an executed transaction.
+Adds a new signer to the authorized set, then resyncs the threshold to a majority of the new signer count. Only callable by the multisig contract itself via an executed transaction. Reverts with `InvalidSigner` if `_signer` is the zero address.
 
 ```solidity
 function addSigner(address _signer) external;
@@ -130,7 +134,7 @@ function addSigner(address _signer) external;
 
 |   Name    |   Type    |                     Description                    |
 | :-------: | :-------: | :----------------------------------------------------: |
-| `_signer` | `address` | Address to register; must not already be a signer. |
+| `_signer` | `address` | Address to register; must be non-zero and not already a signer. |
 
 #### removeSigner
 
@@ -236,7 +240,6 @@ Represents a proposed administrative transaction awaiting or having completed mu
 ```solidity
 struct Transaction {
     address target;
-    uint256 value;
     bytes data;
     uint256 nonce;
     uint8 status;
@@ -246,12 +249,11 @@ struct Transaction {
 
 |      Field      |   Type    |                                       Description                                      |
 | :---------------: | :-------: | :----------------------------------------------------------------------------------------: |
-|     `target`     | `address` |                       Payment processor contract to call.                                |
-|      `value`     | `uint256` |                        ETH value to forward (0 for admin calls).                          |
+|     `target`     | `address` |                       Contract to call.                                |
 |       `data`     |  `bytes`  |                            ABI-encoded admin function call.                                |
 |      `nonce`     | `uint256` |                       Unique identifier preventing replay.                                |
 |      `status`    |  `uint8`  | Current lifecycle state: `PROPOSED` (1), `APPROVED` (2), `EXECUTED` (3), or `CANCELED` (4). |
-| `approvalCount`  | `uint256` |               Cumulative approval count for this transaction hash.                        |
+| `approvalCount`  | `uint256` |               Cumulative approval count; informational only, `executeTransaction` recounts from its `_approvers` argument.                        |
 
 ### Events
 
@@ -260,14 +262,13 @@ struct Transaction {
 Emitted when a new transaction is proposed by a signer.
 
 ```solidity
-event TransactionProposed(bytes32 indexed txHash, address indexed target, uint256 value, bytes data, uint256 nonce, address indexed proposer);
+event TransactionProposed(bytes32 indexed txHash, address indexed target, bytes data, uint256 nonce, address indexed proposer);
 ```
 
 |    Name    |    Type   |                    Description                   |
 | :---------: | :-------: | :--------------------------------------------------: |
 |  `txHash`  | `bytes32` | The keccak256 hash identifying this transaction. |
-|  `target`  | `address` |        The payment processor contract address.   |
-|   `value`  | `uint256` |             ETH value to forward.                |
+|  `target`  | `address` |        The contract address called.   |
 |    `data`  |  `bytes`  |              ABI-encoded calldata.                |
 |   `nonce`  | `uint256` |             Unique proposal nonce.                |
 | `proposer` | `address` |     Address of the signer who proposed.           |
@@ -367,17 +368,16 @@ event ThresholdUpdated(uint256 oldThreshold, uint256 newThreshold);
 | `NotSigner()` | Thrown when the caller is not a registered signer. |
 | `NotSelf()` | Thrown when the caller is not the multisig contract itself. |
 | `TransactionDoesNotExist()` | Thrown when the referenced transaction hash does not exist. |
-| `TransactionNotProposedOrApproved()` | Thrown when a cancel is attempted on a transaction that is not `PROPOSED` or `APPROVED`. |
-| `TransactionNotProposed()` | Thrown when an operation requires `PROPOSED` status but the transaction is not proposed. |
-| `TransactionNotApproved()` | Thrown when execution is attempted but the transaction has not reached `APPROVED` status. |
-| `AlreadyApproved()` | Thrown when approval is attempted on a transaction that is no longer `PROPOSED`. |
+| `TransactionNotProposedOrApproved()` | Thrown when approval or execution is attempted on a transaction that is not `PROPOSED` or `APPROVED` (already executed or canceled). |
+| `TransactionNotApproved()` | Thrown when execution is attempted with fewer than `threshold` valid approvers. |
 | `AlreadyApprovedByThisSigner()` | Thrown when a signer attempts to approve a transaction they have already approved. |
-| `AlreadyExecuted()` | Thrown when the transaction has already been executed. |
 | `ThresholdCannotBeZero()` | Thrown when a threshold update of zero is attempted. |
-| `ExecutionFailed()` | Thrown when the low-level call to the payment processor fails. |
 | `InvalidThreshold()` | Thrown when a provided threshold is below a majority of the signer count, exceeds it, or is otherwise invalid. |
 | `InvalidTarget()` | Thrown when the target address is the zero address. |
 | `SignerCountBelowThreshold()` | Thrown when `updateThreshold` is given a new threshold above the current signer count. |
 | `AlreadyASigner()` | Thrown when the provided address is already a registered signer. |
 | `NotASigner()` | Thrown when the provided address is not a registered signer. |
 | `InsufficientSigners()` | Thrown when the initial signer array has fewer than `MINIMUM_SIGNERS` entries, or when removing a signer would leave fewer than that. |
+| `InvalidSigner()` | Thrown when a signer is the zero address. |
+| `ApproversNotSorted()` | Thrown when `executeTransaction`'s approvers are not in strictly ascending order. |
+| `InvalidApprover(address approver)` | Thrown when an execution approver is no longer a signer or never approved the transaction. |

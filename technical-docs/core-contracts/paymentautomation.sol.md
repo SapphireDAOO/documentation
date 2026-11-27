@@ -5,7 +5,7 @@ Keeper adapter that triggers automated release and refund of due invoices on [Si
 - **Chainlink CRE**: `onReport`, called by the Keystone forwarder with a DON-signed report. The forwarder confirms this contract advertises `IReceiver` over ERC-165 before delivering.
 - **Gelato Web3 Functions**: `checker`, polled offchain, which names `processDueTasks` as the exec target.
 
-Only one keeper network is meant to be active at a time; the second is redundancy, to be switched on if the primary stalls or is decommissioned. Both paths converge on the same processor call, so running both at once is still safe: whichever fires first drains the queue and the other finds nothing due. `SimplePaymentProcessor` holds this adapter's address as an immutable set at deployment, so the pairing is fixed; changing it means redeploying both contracts (see [MasterDeployer.sol](masterdeployer.sol.md#deploycore)).
+Only one keeper network is meant to be active at a time; the second is redundancy, to be switched on if the primary stalls or is decommissioned. Both paths converge on the same processor call, so running both at once is still safe: whichever fires first drains the queue and the other finds nothing due. `SimplePaymentProcessor` holds this adapter's address as an immutable set at deployment, so the pairing is fixed; changing it means redeploying both contracts (see [SimpleDeployer.sol](simpledeployer.sol.md)).
 
 You can find the full code implementation [here](https://github.com/SapphireDAOO/payment-processor/blob/main/src/PaymentAutomation.sol)
 
@@ -37,7 +37,7 @@ address public immutable WORKFLOW_OWNER
 
 #### PP_STORAGE
 
-Reference to the external Payment Processor storage contract, used for owner checks.
+Reference to the external Payment Processor storage contract, read for the pause state.
 
 ```solidity
 IPaymentProcessorStorage public immutable PP_STORAGE
@@ -51,7 +51,7 @@ IPaymentProcessorStorage public immutable PP_STORAGE
 
 Wires the adapter to the storage contract and the keeper identities it trusts.
 
-Every value here is fixed at construction. The processor is not a constructor argument: it is read back from the deployer via `IPendingProcessorProvider.pendingProcessor()`, which keeps this contract's init code free of the processor's address so its own address stays predictable via CREATE2. The deployer must therefore implement that interface (in practice, [MasterDeployer.sol](masterdeployer.sol.md), which resolves it to the already-deployed `SimplePaymentProcessor`). Reverts with `InvalidAddress` if the storage address is the zero address, or if the resolved processor address is the zero address.
+Every value here is fixed at construction. The processor is not a constructor argument: it is read back from the deployer via `IPendingProcessorProvider.pendingProcessor()`, which keeps this contract's init code free of the processor's address so its own address stays predictable via CREATE2. The deployer must therefore implement that interface (in practice, [SimpleDeployer.sol](simpledeployer.sol.md), the only contract that deploys this adapter, which resolves it to the `SimplePaymentProcessor` it is deploying alongside). Reverts with `InvalidAddress` if the storage address is the zero address, or if the resolved processor address is the zero address.
 
 ```solidity
 constructor(address _paymentProcessorStorageAddress, address _forwarderAddress, address _workflowOwner);
@@ -160,6 +160,6 @@ event DueTasksProcessed(address indexed caller, bytes32 indexed source);
 
 | Error | Description |
 | :----: | :----------: |
-| `NotAuthorized()` | Thrown when the caller lacks the required role or permission. |
+| `NotAuthorized()` | Thrown when `onReport` is not called by `FORWARDER`. |
 | `InvalidAddress()` | Thrown when the storage address supplied to the constructor is the zero address, or the processor resolved via `pendingProcessor()` is the zero address. |
 | `UnauthorizedWorkflowOwner(address _workflowOwner)` | Thrown when a CRE report's metadata does not carry the authorized workflow owner. |

@@ -1,6 +1,6 @@
 # PaymentProcessorStorage.sol
 
-The PaymentProcessorStorage Solidity smart contract serves as the core state and configuration layer for the SapphireDao platform. It manages invoice ID sequencing, fee parameters, and access permissions. Other contracts, such as [SimplePaymentProcessor.sol](simplepaymentprocessor.sol.md) and [IntermediatedPaymentProcessor.sol](intermediatedpaymentprocessor.sol.md), rely on it for global settings and controlled state updates.
+The PaymentProcessorStorage Solidity smart contract holds the configuration shared by both processors: the intermediated platforms operator, fee signer, fee receiver, WETH address, and the pause/emergency-pause state. Invoice nonces are no longer tracked here; [SimplePaymentProcessor.sol](simplepaymentprocessor.sol.md) and [IntermediatedPaymentProcessor.sol](intermediatedpaymentprocessor.sol.md) each keep their own.
 
 Contract Address: [0x58422C5A8959502a2304b2AfF97dAebF30262CA6](https://sepolia.basescan.org/address/0x58422C5A8959502a2304b2AfF97dAebF30262CA6)
 
@@ -8,9 +8,7 @@ You can find the full implementation [here](https://github.com/SapphireDAOO/paym
 
 PaymentProcessorStorage.sol enables:
 
-- Sequential invoice ID management
-- System-wide configuration for fees and gas thresholds
-- Access control for privileged contract calls
+- System-wide configuration: fee signer, fee receiver, WETH address, and the intermediated platforms operator
 - State-sharing across other contracts in the SapphireDao ecosystem
 - Pausing both payment processors, either indefinitely (owner) or temporarily without owner involvement (emergency pauser)
 
@@ -80,7 +78,7 @@ address public immutable WETH
 
 Initializes the contract with the given configuration.
 
-Sets the contract owner, records `feeReceiver`, `weth`, and `intermediatedPlatformsOperator`, and initializes the invoice nonce counter. Reverts with `InvalidWeth` if `weth` is the zero address. Also fetches the addresses to authorize from its deployer: `msg.sender` must implement [`IAuthorizedAddressProvider`](masterdeployer.sol.md#related-interface-iauthorizedaddressprovider) (in practice, [MasterDeployer.sol](masterdeployer.sol.md)), and this contract calls `authorizedAddresses()` on it once, at construction, emitting `AuthorizationUpdated` for each address returned. Keeping this list out of the constructor arguments keeps it out of the CREATE2 init code, so this contract's address is predictable before the authorized processors are deployed. Authorization is fixed here, at deployment, and cannot be changed afterwards; there is no setter. `feeReceiver` and `weth` are likewise fixed at construction as immutables; only `intermediatedPlatformsOperator` and `feeSigner` remain settable after deployment (via [setIntermediatedPlatformsOperator](#setintermediatedplatformsoperator) and [setFeeSigner](#setfeesigner)).
+Sets the contract owner, and records `feeReceiver`, `weth`, and `intermediatedPlatformsOperator`. Reverts with `InvalidWeth` if `weth` is the zero address. The init code holds only this configuration, so this contract's CREATE2 address is predictable before the processors that reference it exist, without needing a deployer callback. `feeReceiver` and `weth` are fixed at construction as immutables; only `intermediatedPlatformsOperator` and `feeSigner` remain settable after deployment (via [setIntermediatedPlatformsOperator](#setintermediatedplatformsoperator) and [setFeeSigner](#setfeesigner)).
 
 ```solidity
 constructor(Configuration memory _configuration) ;
@@ -91,28 +89,6 @@ constructor(Configuration memory _configuration) ;
 |       Name       |      Type       |                                      Description                                      |
 | :--------------: | :-------------: | :-----------------------------------------------------------------------------------: |
 | `_configuration` | `Configuration` | The initial configuration: owner, fee receiver, intermediated platforms operator, and WETH address. |
-
-#### updateInvoiceNonce
-
-Updates the invoice nonce counter.
-
-Increments the internal nonce by the provided amount.
-
-```solidity
-function updateInvoiceNonce(uint216 _by) external onlyAuthorized returns (uint216 totalInvoices);
-```
-
-**Parameters**
-
-| Name  |   Type    |                  Description                  |
-| :---: | :-------: | :-------------------------------------------: |
-| `_by` | `uint216` | The amount to increment the invoice nonce by. |
-
-**Returns**
-
-|      Name       |   Type    |                  Description                  |
-| :-------------: | :-------: | :-------------------------------------------: |
-| `totalInvoices` | `uint216` | The updated total number of invoices created. |
 
 #### setFeeSigner
 
@@ -261,34 +237,6 @@ function getPauseState() external view returns (bool pausedState, uint256 expiry
 | `pausedState` |  `bool`   |                    True for an owner pause, or an emergency pause that has not yet expired.                    |
 |   `expiry`    | `uint256` | The emergency pause expiry timestamp, or 0 when none is pending. Non-zero with `pausedState` false means the pause lapsed without being approved or lifted. |
 
-#### getNextInvoiceNonce
-
-Returns the nonce that will be assigned to the next invoice.
-
-```solidity
-function getNextInvoiceNonce() external view returns (uint216 nextInvoiceNonceValue);
-```
-
-**Returns**
-
-|          Name           |   Type    |          Description          |
-| :---------------------: | :-------: | :---------------------------: |
-| `nextInvoiceNonceValue` | `uint216` | The next invoice nonce value. |
-
-#### totalInvoiceCreated
-
-Returns the total number of unique invoices created.
-
-```solidity
-function totalInvoiceCreated() public view returns (uint216 totalInvoices);
-```
-
-**Returns**
-
-|      Name       |   Type    |              Description              |
-| :-------------: | :-------: | :-----------------------------------: |
-| `totalInvoices` | `uint216` | The total number of invoices created. |
-
 #### getFeeSigner
 
 Returns the key whose signature authorizes a per-invoice fee receiver.
@@ -352,19 +300,6 @@ event ConfigurationInitialized(Configuration config);
 |   Name   |      Type       |                     Description                      |
 | :------: | :-------------: | :--------------------------------------------------: |
 | `config` | `Configuration` | The configuration the contract was initialized with. |
-
-#### AuthorizationUpdated
-
-Emitted when an address is granted or revoked authorization.
-
-```solidity
-event AuthorizationUpdated(address indexed account, bool authorized);
-```
-
-|     Name     |   Type    |                   Description                   |
-| :----------: | :-------: | :---------------------------------------------: |
-|  `account`   | `address` | The address whose authorization status changed. |
-| `authorized` |  `bool`   |          The new authorization status.          |
 
 #### FeeSignerUpdated
 
@@ -458,7 +393,6 @@ event EmergencyPauserUpdated(address indexed emergencyPauser);
 |     `NotAuthorized()`      |           Thrown when a caller attempts an action without the required authorization.           |
 |    `InvalidFeeSigner()`    |                    Thrown when setting the fee signer to the zero address.                       |
 |      `InvalidWeth()`       |          Thrown when deploying with the zero address as the wrapped native token.                |
-|     `InvalidFeeRate()`     |   Declared but never thrown; `FEE_RATE` is a fixed constant now, so there is nothing left to validate.   |
 |     `AlreadyPaused()`      | Thrown when pausing a system that is already paused, or that has an unresolved emergency pause. |
 |       `NotPaused()`        |                       Thrown when unpausing a system that is not paused.                        |
 | `NoActiveEmergencyPause()` |           Thrown when approving an emergency pause that is absent or already expired.           |

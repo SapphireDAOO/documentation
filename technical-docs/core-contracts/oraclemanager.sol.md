@@ -2,7 +2,7 @@
 
 The OracleManager contract manages Chainlink price feeds and sequencer uptime checks used by the [IntermediatedPaymentProcessor.sol](intermediatedpaymentprocessor.sol.md) to convert USD-denominated invoice prices into the equivalent payment token amounts.
 
-It is deployed as a standalone contract and referenced by the IntermediatedPaymentProcessor via the `IOracleManager` interface. Write access is restricted to the owner of the linked [PaymentProcessorStorage.sol](paymentprocessorstorage.sol.md) contract.
+It is deployed as a standalone contract and referenced by the IntermediatedPaymentProcessor via the `IOracleManager` interface. Write access is restricted to the owner of the linked [PaymentProcessorStorage.sol](paymentprocessorstorage.sol.md) contract, or to that storage contract itself.
 
 You can find the full code implementation [here](https://github.com/SapphireDAOO/payment-processor/blob/main/src/OracleManager.sol)
 
@@ -97,7 +97,7 @@ Prices `_paymentToken` with its registered feed, then divides by `_toAggregator`
 function getValueInCurrency(address _paymentToken, uint256 _amount, address _toAggregator)
     external
     view
-    returns (uint256 value);
+    returns (uint256 value, uint256 validUntil);
 ```
 
 **Parameters**
@@ -110,9 +110,10 @@ function getValueInCurrency(address _paymentToken, uint256 _amount, address _toA
 
 **Returns**
 
-|  Name   |   Type    |                     Description                     |
-| :-----: | :-------: | :----------------------------------------------------: |
-| `value` | `uint256` | The converted amount, with `FEED_DECIMAL` decimals. |
+|    Name      |   Type    |                     Description                     |
+| :-----------: | :-------: | :----------------------------------------------------: |
+|   `value`     | `uint256` | The converted amount, with `FEED_DECIMAL` decimals. |
+| `validUntil`  | `uint256` | `_paymentToken`'s price's `updatedAt + heartbeat`; `type(uint256).max` with no heartbeat. Reflects only the token-side feed; `_toAggregator`'s own freshness is not tracked. |
 
 #### getUsdPerTokenBatch
 
@@ -121,7 +122,10 @@ Fetches Chainlink USD prices for several payment tokens in one call.
 Applies the same validation as [getUsdPerToken](#getusdpertoken) to each token, but checks sequencer uptime once for the whole batch rather than once per token. Reverts on the first unsupported or invalid token, aborting the entire batch.
 
 ```solidity
-function getUsdPerTokenBatch(address[] calldata _paymentTokens) external view returns (uint256[] memory prices);
+function getUsdPerTokenBatch(address[] calldata _paymentTokens)
+    external
+    view
+    returns (uint256[] memory prices, uint256[] memory validUntil);
 ```
 
 **Parameters**
@@ -132,9 +136,10 @@ function getUsdPerTokenBatch(address[] calldata _paymentTokens) external view re
 
 **Returns**
 
-|  Name    |     Type      |                             Description                             |
-| :------: | :-----------: | :----------------------------------------------------------------------: |
-| `prices` | `uint256[]`   | Each token's USD price with 8 decimals, index-aligned with `_paymentTokens`. |
+|    Name     |     Type      |                             Description                             |
+| :----------: | :-----------: | :----------------------------------------------------------------------: |
+|   `prices`   | `uint256[]`   | Each token's USD price with 8 decimals, index-aligned with `_paymentTokens`. |
+| `validUntil` | `uint256[]`   | Each price's `updatedAt + heartbeat`, index-aligned with `prices`; `type(uint256).max` with no heartbeat. |
 
 #### isSupportedToken
 
@@ -215,7 +220,7 @@ event PriceFeedSet(address indexed token, address indexed aggregator, uint96 hea
 
 |        Error         |                                     Description                                     |
 | :------------------: | :---------------------------------------------------------------------------------: |
-|  `NotAuthorized()`   |          Thrown when the caller is not the owner of the storage contract.           |
+|  `NotAuthorized()`   |          Thrown when the caller is neither the storage owner nor the storage contract itself.           |
 | `UnsupportedToken()` |              Thrown when a payment token has no configured price feed.              |
 |    `StalePrice()`    |    Thrown when the Chainlink round is incomplete (`answeredInRound < roundId`).     |
 |  `SequencerDown()`   | Thrown when the L2 sequencer is down or still within the post-restart grace period. |

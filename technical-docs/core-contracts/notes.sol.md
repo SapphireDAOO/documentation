@@ -1,6 +1,6 @@
 # Notes.sol
 
-The `Notes.sol` Solidity contract stores encrypted order notes and tracks per-user opened state for SapphireDao payment flows. It is designed to be called by authorized payment processors (for example, `SimplePaymentProcessor.sol` and `IntermediatedPaymentProcessor.sol`). The allowlist of who may write notes is fixed once, at construction; there is no setter to change it afterwards.
+The `Notes.sol` Solidity contract stores encrypted order notes and tracks per-user opened state for SapphireDao payment flows. Only `SimplePaymentProcessor.sol` writes to it; `IntermediatedPaymentProcessor.sol` does not reference `Notes` at all, so intermediated invoices have no on-chain notes. The allowlist of who may write notes is fixed once, at construction; there is no setter to change it afterwards.
 
 Notes.sol enables:
 
@@ -45,7 +45,7 @@ IPaymentProcessorStorage public immutable PP_STORAGE
 Active note encryption version used for newly created notes. Fixed at compile time; there is no setter.
 
 ```solidity
-uint8 private constant CURRENT_VERSION = 1
+uint8 public constant CURRENT_VERSION = 1
 ```
 
 ### Functions
@@ -54,7 +54,7 @@ uint8 private constant CURRENT_VERSION = 1
 
 Initializes the Notes contract with a payment processor storage reference, and fixes the write allowlist for good.
 
-Fetches the addresses to authorize from its deployer: `msg.sender` must implement [`IAuthorizedAddressProvider`](masterdeployer.sol.md#related-interface-iauthorizedaddressprovider) (in practice, [MasterDeployer.sol](masterdeployer.sol.md)), and this contract calls `authorizedAddresses()` on it once, at construction. Unlike [PaymentProcessorStorage.sol](paymentprocessorstorage.sol.md#constructor), this does not emit a per-address event; the allowlist is simply populated silently. There is no setter, so the set of addresses allowed to write notes can never change after deployment.
+Fetches the addresses to authorize from its deployer: `msg.sender` must implement `IAuthorizedAddressProvider` (in practice, [SimpleDeployer.sol](simpledeployer.sol.md), the only contract that deploys `Notes`), and this contract calls `authorizedAddresses()` on it once, at construction. `SimpleDeployer` authorizes only the `SimplePaymentProcessor` it deploys alongside `Notes`, plus itself (so it can read `authorizedAddresses` during the callback); `IntermediatedPaymentProcessor` is never authorized, since it is deployed separately and never references `Notes`. This does not emit a per-address event; the allowlist is simply populated silently, and there is no setter, so it can never change after deployment.
 
 ```solidity
 constructor(address _paymentProcessorStorageAddress) ;
@@ -292,7 +292,7 @@ event PublicKeySet(address indexed account, bytes publicKey, uint8 version);
 
 #### NoteStateChanged
 
-Emitted when a user changes their opened state for a note.
+Emitted when a note is marked opened for an account.
 
 ```solidity
 event NoteStateChanged(uint216 indexed invoiceId, uint256 indexed noteId, address indexed user, bool opened);
@@ -303,7 +303,7 @@ event NoteStateChanged(uint216 indexed invoiceId, uint256 indexed noteId, addres
 | `invoiceId` | `uint216` | The unique identifier of the invoice the note belongs to. |
 |  `noteId`   | `uint256` |            The unique identifier of the note.             |
 |   `user`    | `address` |   The address of the user whose note state was updated.   |
-|  `opened`   |  `bool`   | Whether the note is marked as opened or not by the user.  |
+|  `opened`   |  `bool`   | Always `true`; notes cannot be marked unopened.  |
 
 ### Errors
 

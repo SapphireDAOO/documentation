@@ -6,7 +6,7 @@ Contract Address: [0xbCd3f9AB4e0b09044053102A353C0B710106e08a](https://sepolia.b
 
 You can find the full implementation [here](https://github.com/SapphireDAOO/payment-processor/blob/main/src/SimplePaymentProcessor.sol)
 
-Scheduled invoices are kept in an internal min-heap and processed by `processDueTasks`, which the registered [PaymentAutomation.sol](paymentautomation.sol.md) adapter calls on behalf of a keeper network (Chainlink CRE or Gelato). This contract holds no keeper configuration of its own: no forwarder address, no workflow owner, no CRE report handling; all of that now lives in the `PaymentAutomation` adapter.
+Scheduled invoices are kept in an internal min-heap and processed by `processDueTasks`, which the registered [PaymentAutomation.sol](paymentautomation.sol.md) adapter calls on behalf of a keeper network (Chainlink CRE or Gelato), but which is permissionless and callable by anyone, including `refundBuyer` directly. This contract holds no keeper configuration of its own: no forwarder address, no workflow owner, no CRE report handling; all of that now lives in the `PaymentAutomation` adapter.
 
 Every value-moving entrypoint (everything except `cancelInvoice`, which moves no funds) reverts with `ContractPaused` while [PaymentProcessorStorage.sol](paymentprocessorstorage.sol.md#pause) reports the system paused.
 
@@ -151,7 +151,7 @@ Initializes the payment processor with the contracts it is permanently paired wi
 
 Sets `PP_STORAGE`, the notes contract, `AUTOMATION`, and `ESCROW_HOLD_PERIOD`. Every dependency here is immutable; changing one means redeploying the processor. Reverts with `InvalidHoldPeriod` if `_escrowHoldPeriod` is zero. The minimum invoice value and decision window are not constructor parameters: they are the fixed constants `MINIMUM_INVOICE_VALUE` and `SELLER_DEFAULT_DECISION_WINDOW`. The fee rate, the fee receiver, and the WETH address the platform fee is paid in all live in `PP_STORAGE`, not here; this contract reads `PP_STORAGE.WETH()` when it pays a fee.
 
-The `automation` address is not optional and cannot be attached later: it must be supplied at construction, predicted via `MasterDeployer`'s CREATE2 scheme before [PaymentAutomation.sol](paymentautomation.sol.md) itself is deployed, since the two contracts hold each other's address as immutables (see [MasterDeployer.sol](masterdeployer.sol.md#deploycore)).
+The `automation` address is not optional and cannot be attached later: it must be supplied at construction, predicted via CREATE2 before [PaymentAutomation.sol](paymentautomation.sol.md) itself is deployed, since the two contracts hold each other's address as immutables. [SimpleDeployer.sol](simpledeployer.sol.md) coordinates this.
 
 ```solidity
 constructor(
@@ -290,7 +290,7 @@ function cancelInvoice(uint216 _invoiceId) external;
 
 Releases the funds held in escrow for a specific invoice to the seller.
 
-Only callable by the seller. Invoice must be in `ACCEPTED` state (reverts `InvalidInvoiceState` otherwise) and `releaseAt` must have passed (reverts `HoldPeriodHasNotBeenExceeded` otherwise). Deducts the platform fee before transferring the net amount to the seller, using the fee rate captured on the invoice at creation (`feeRate`), not the current global rate, so a later change to the global rate never affects an already-created invoice. The seller is paid in native currency; the fee is pulled from escrow as native currency, wrapped into the WETH contract [configured on `PaymentProcessorStorage`](paymentprocessorstorage.sol.md#weth), and sent to the fee receiver as WETH, so a receiver that rejects native transfers is still paid. The fee receiver is the one authorized at acceptance (`feeReceiver`), falling back to [`PaymentProcessorStorage`'s global fee receiver](paymentprocessorstorage.sol.md#fee_receiver) for invoices accepted before this feature existed.
+Only callable by the seller. Invoice must be in `ACCEPTED` state (reverts `InvalidInvoiceState` otherwise) and `releaseAt` must have passed (reverts `HoldPeriodHasNotBeenExceeded` otherwise). Deducts the platform fee before transferring the net amount to the seller, using the fee rate captured on the invoice at creation (`feeRate`), not the current global rate, so a later change to the global rate never affects an already-created invoice. Reverts with `EscrowWithdrawFailed` if either the seller's own transfer or the fee payout fails. The seller is paid in native currency; the fee is pulled from escrow as native currency, wrapped into the WETH contract [configured on `PaymentProcessorStorage`](paymentprocessorstorage.sol.md#weth), and sent to the fee receiver as WETH, so a receiver that rejects native transfers is still paid. The fee receiver is the one authorized at acceptance (`feeReceiver`), falling back to [`PaymentProcessorStorage`'s global fee receiver](paymentprocessorstorage.sol.md#fee_receiver) for invoices accepted before this feature existed.
 
 ```solidity
 function release(uint216 _invoiceId) public whenNotPaused;
@@ -306,7 +306,7 @@ function release(uint216 _invoiceId) public whenNotPaused;
 
 Refunds the buyer of a specific invoice when the seller fails to act in time.
 
-Invoice must be in `PAID` state or retry state after seller release action fails multiple times, otherwise reverts with `InvoiceNotEligibleForRefund`. Attempts to withdraw the price to the buyer; on success the invoice transitions to `REFUNDED`, is removed from the heap, and its balance is zeroed. On withdrawal failure, the retry counter is incremented and the invoice stays `PAID` for a future retry; once retries would exceed `MAX_WITHDRAWAL_RETRIES`, the escrowed funds are instead burned to `address(0)` and the invoice transitions to `BURNED`. This is terminal and unrecoverable; there is no `releaseLocked`-style recovery path anymore. Guarded by `nonReentrant`.
+Callable by anyone. Invoice must be in `PAID` state or retry state after seller release action fails multiple times, otherwise reverts with `InvoiceNotEligibleForRefund`. Attempts to withdraw the price to the buyer; on success the invoice transitions to `REFUNDED`, is removed from the heap, and its balance is zeroed. On withdrawal failure, the retry counter is incremented and the invoice stays `PAID` for a future retry; once retries would exceed `MAX_WITHDRAWAL_RETRIES`, the escrowed funds are instead burned to `address(0)` and the invoice transitions to `BURNED`. This is terminal and unrecoverable; there is no `releaseLocked`-style recovery path anymore. Guarded by `nonReentrant`.
 
 ```solidity
 function refundBuyer(uint216 _invoiceId) public nonReentrant whenNotPaused;
@@ -334,9 +334,9 @@ function hasDueTasks() external view returns (bool dueTasksExist);
 
 #### processDueTasks
 
-Processes due invoice tasks (auto-release and auto-refund) within the gas threshold. Callable by the owner as a manual fallback, or by the registered automation adapter. Processing stops once remaining gas drops below the configured gas threshold, so leftover tasks are picked up on the next call.
+Processes due invoice tasks (auto-release and auto-refund) within the gas threshold. Callable by anyone, with no access check at all; the processor relies on there being nothing to gain from calling it other than doing the scheduled work. Processing stops once remaining gas drops below the configured gas threshold, so leftover tasks are picked up on the next call. A failed withdrawal leaves its task due rather than removing it, so `processDueTasks` retries it within the same call before moving to the next task.
 
-Only callable by the owner or by `automation` (reverts with `NotAuthorized` otherwise). Guarded by `nonReentrant`. The CRE/Gelato-specific entrypoints and forwarder/workflow-owner configuration that used to live here have moved to [PaymentAutomation.sol](paymentautomation.sol.md); this contract now only exposes the bare `hasDueTasks`/`processDueTasks` pair and trusts nothing but the `automation` address, which is fixed at deployment.
+Guarded by `nonReentrant`. The CRE/Gelato-specific entrypoints and forwarder/workflow-owner configuration that used to live here have moved to [PaymentAutomation.sol](paymentautomation.sol.md); this contract now only exposes the bare `hasDueTasks`/`processDueTasks` pair, and `PaymentAutomation`'s own Gelato-facing `processDueTasks` wrapper is equally unrestricted.
 
 ```solidity
 function processDueTasks() external nonReentrant whenNotPaused;
@@ -366,7 +366,7 @@ function calculateFee(uint256 _amount) public view returns (uint256 feeValue);
 
 #### getNextInvoiceNonce
 
-Gets the current invoice nonce counter.
+Gets the current invoice nonce counter. This processor keeps its own counter; [IntermediatedPaymentProcessor.sol](intermediatedpaymentprocessor.sol.md#getnextinvoicenonce) keeps a separate one.
 
 ```solidity
 function getNextInvoiceNonce() external view returns (uint216 nextInvoiceNonceValue);
@@ -615,10 +615,9 @@ event PaymentBurned(uint216 indexed invoiceId, uint256 amount);
 |                           Error                            |                                                 Description                                                 |
 | :--------------------------------------------------------: | :---------------------------------------------------------------------------------------------------------: |
 |                  `InvalidHoldPeriod()`                     |                     Thrown when the contract is deployed with a zero escrow hold period.                    |
-|                     `NotAuthorized()`                      |                        Thrown when the caller lacks the required role or permission.                        |
+|                     `NotAuthorized()`                      |                        Thrown when the caller is not the invoice's seller.                        |
 |                     `ValueIsTooLow()`                      |                     Thrown when the provided value is lower than the required minimum.                      |
 |                  `InvalidHeapPosition()`                   |                                 Thrown when a task's heap index is invalid.                                 |
-|                 `InvalidDecisionWindow()`                  |          Declared but never thrown; the decision window is a fixed constant now, so there is nothing left to validate.          |
 | `IncorrectPaymentAmount(uint256 _sent, uint256 _expected)` |               Thrown when the payment amount sent does not match the expected invoice price.                |
 |                  `InvoiceAlreadyExists()`                  |                        Thrown when trying to create an invoice that already exists.                         |
 |        `InvalidInvoiceState(uint256 _invoiceState)`        |                  Thrown when the invoice is in an invalid state for the requested action.                   |
@@ -630,5 +629,5 @@ event PaymentBurned(uint216 indexed invoiceId, uint256 amount);
 |                `InvalidFeeAuthorization()`                 |         Thrown when the fee receiver is not authorized by a signature from the configured fee signer.        |
 |                   `InvalidFeeReceiver()`                   |                       Thrown when the zero address is supplied as the fee receiver.                          |
 |               `UnexpectedNativeTransfer()`                 |         Thrown when native currency is sent to the processor outside of a fee being wrapped into WETH.       |
-|                  `EscrowWithdrawFailed()`                  |             Thrown when the escrow withdrawal fails during a manual release, reject, or refund.             |
+|                  `EscrowWithdrawFailed()`                  |             Thrown when the escrow withdrawal fails during a manual release or reject.             |
 |                     `ContractPaused()`                     |                 Thrown when a value-moving entrypoint is called while the system is paused.                 |
